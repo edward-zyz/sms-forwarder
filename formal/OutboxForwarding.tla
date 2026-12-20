@@ -183,14 +183,16 @@ ResetRunIsolation ==
     /\ UNCHANGED <<enabled, generation, queue, seen, jobState, runGen,
                    runStopped, inFlight, destHealthy, staleFailBlocked>>
 
-\* 11. 用户手动点击「重试发送」（仅在 enabled 时允许）：重置所有条目 attempts 为 0
+\* 11. 用户手动点击「重试发送」（仅在 enabled 时允许）：同步递增 generation 并重置所有条目 attempts 为 0
+\*     允许在 jobState = "SENDING" 时并发触发；递增 generation 后旧在途 Run 会进入 FinishSendFailStale，绝不污染清零结果
 ManualRetry ==
     /\ enabled
-    /\ jobState = "IDLE"
+    /\ generation < MaxGen
     /\ \E e \in DOMAIN queue : queue[e] > 0
+    /\ generation' = generation + 1
     /\ queue' = [e \in DOMAIN queue |-> 0]
     /\ failedDests' = {}
-    /\ UNCHANGED <<enabled, generation, seen, jobState, runGen,
+    /\ UNCHANGED <<enabled, seen, jobState, runGen,
                    runStopped, inFlight, destHealthy, staleFailBlocked>>
 
 \* 12. 用户手动点击「清空队列」（仅在 !enabled 时允许）

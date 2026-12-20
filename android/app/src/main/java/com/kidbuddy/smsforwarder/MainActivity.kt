@@ -419,6 +419,9 @@ class MainActivity : AppCompatActivity() {
     private fun retryQueue() {
         synchronized(State.gate) {
             if (!OutboxStateMachine.canManualRetry(State.enabled(this))) { toast("请先开启自动转发"); return }
+            val prefs = State.prefs(this)
+            val nextGen = OutboxStateMachine.nextGeneration(prefs.getLong("generation", 0))
+            prefs.edit().putLong("generation", nextGen).commit()
             Store(this).use { it.retry() }
             State.status(this, "已安排重试")
             ForwardJob.schedule(this)
@@ -427,8 +430,9 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun clearQueue() {
-        val enabled = State.enabled(this)
-        val summary = Store(this).use { it.summary() }
+        val (enabled, summary) = synchronized(State.gate) {
+            State.enabled(this) to Store(this).use { it.summary() }
+        }
         if (enabled && OutboxStateMachine.canClearExhausted(summary)) {
             ui.dialog().setTitle("清理失败项？")
                 .setMessage("将删除 ${summary.exhausted} 条已连续失败 ${OutboxStateMachine.MAX_ATTEMPTS} 次的积压消息，不影响正常排队中的消息与新短信接收。")
@@ -506,7 +510,7 @@ class MainActivity : AppCompatActivity() {
         val hasDest = config != null && config.destinations.isNotEmpty()
         val snapshot = currentReadinessSnapshot(configResult)
         val ready = snapshot.isReady
-        val queueSummary = Store(this).use { it.summary() }
+        val queueSummary = synchronized(State.gate) { Store(this).use { it.summary() } }
         val count = queueSummary.total
 
         val nextHeroState = ServiceReadinessMachine.evaluate(snapshot)
