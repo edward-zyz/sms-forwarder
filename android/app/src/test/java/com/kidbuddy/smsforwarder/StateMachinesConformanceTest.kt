@@ -292,4 +292,50 @@ class StateMachinesConformanceTest {
         assertEquals(listOf("测试"), editor.rules.excludeKeywords)
         assertEquals(listOf("106900*"), editor.rules.allowedSenders)
     }
+
+    @Test
+    fun outboxBatchEnqueueStillSchedulesWhenLaterDestinationHitsQueueLimit() {
+        val queued = mutableListOf<String>()
+        val result = OutboxStateMachine.enqueueDispatches(listOf("dest-1", "dest-2", "dest-3")) { destId ->
+            when (destId) {
+                "dest-1" -> {
+                    queued += destId
+                    true
+                }
+                "dest-2" -> throw IllegalArgumentException("待发队列已满（200 条），本条短信未入队，请处理积压")
+                else -> false
+            }
+        }
+
+        assertEquals(listOf("dest-1"), queued)
+        assertEquals(1, result.queuedCount)
+        assertTrue(result.shouldSchedule)
+        assertEquals("待发队列已满（200 条），本条短信未入队，请处理积压", result.lastError)
+    }
+
+    @Test
+    fun outboxBatchEnqueueDoesNotScheduleWhenAllDestinationsFail() {
+        val result = OutboxStateMachine.enqueueDispatches(listOf("dest-1", "dest-2")) { _ ->
+            throw IllegalArgumentException("待发队列已满")
+        }
+
+        assertEquals(0, result.queuedCount)
+        assertFalse(result.shouldSchedule)
+        assertEquals("待发队列已满", result.lastError)
+    }
+
+    @Test
+    fun outboxManualRetryGenerationBumpBlocksStaleInFlightFailure() {
+        val runGen = 5L
+        val afterManualRetryGen = OutboxStateMachine.nextGeneration(runGen)
+        assertEquals(
+            OutboxStateMachine.FailureDisposition.IGNORE_STALE_RUN,
+            OutboxStateMachine.onSendFailure(
+                stopped = false,
+                enabled = true,
+                runGeneration = runGen,
+                currentGeneration = afterManualRetryGen,
+            ),
+        )
+    }
 }

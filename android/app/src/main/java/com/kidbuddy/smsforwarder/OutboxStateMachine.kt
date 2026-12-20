@@ -118,4 +118,32 @@ object OutboxStateMachine {
 
     /** 开关切换或配置变更统一递增代际号。 */
     fun nextGeneration(current: Long): Long = current + 1L
+
+    /** 多目的地批量入队结果：只要至少有 1 条成功入队，就必须触发后台调度。 */
+    data class BatchEnqueueResult(
+        val queuedCount: Int,
+        val lastError: String? = null,
+    ) {
+        val shouldSchedule: Boolean get() = queuedCount > 0
+    }
+
+    /**
+     * 多目的地批量入队协调：逐个目的地尝试入队；若中途因队列满或超长抛 IllegalArgumentException，
+     * 记录错误并继续，确保先前已入队的消息不会被跳过调度。
+     */
+    inline fun <T> enqueueDispatches(
+        dispatches: List<T>,
+        enqueue: (T) -> Boolean,
+    ): BatchEnqueueResult {
+        var queued = 0
+        var lastError: String? = null
+        for (dispatch in dispatches) {
+            try {
+                if (enqueue(dispatch)) queued++
+            } catch (e: IllegalArgumentException) {
+                lastError = e.message ?: "短信未入队"
+            }
+        }
+        return BatchEnqueueResult(queuedCount = queued, lastError = lastError)
+    }
 }

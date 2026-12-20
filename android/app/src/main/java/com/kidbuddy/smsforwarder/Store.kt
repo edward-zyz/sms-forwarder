@@ -33,8 +33,13 @@ class Store(context: Context) : SQLiteOpenHelper(context, "outbox.db", null, 2) 
         arrayOf(OutboxStateMachine.MAX_ATTEMPTS.toString()),
     ).use { it.moveToFirst(); it.getInt(0) }
 
-    fun summary(): OutboxStateMachine.QueueSummary =
-        OutboxStateMachine.QueueSummary(total = count(), exhausted = exhaustedCount())
+    fun summary(): OutboxStateMachine.QueueSummary = readableDatabase.rawQuery(
+        "SELECT COUNT(*), COALESCE(SUM(CASE WHEN attempts >= ? THEN 1 ELSE 0 END), 0) FROM queue",
+        arrayOf(OutboxStateMachine.MAX_ATTEMPTS.toString()),
+    ).use {
+        it.moveToFirst()
+        OutboxStateMachine.QueueSummary(total = it.getInt(0), exhausted = it.getInt(1))
+    }
 
     fun add(text: String, hash: String? = null, destinationId: String = "", ruleName: String = ""): Boolean {
         val db = writableDatabase

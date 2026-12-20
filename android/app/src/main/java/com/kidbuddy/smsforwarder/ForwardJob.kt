@@ -8,6 +8,7 @@ import android.content.ComponentName
 import android.content.Context
 import java.io.ByteArrayOutputStream
 import java.net.URL
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicBoolean
 import javax.net.ssl.HttpsURLConnection
 
@@ -32,7 +33,7 @@ class ForwardJob : JobService() {
             runGeneration = generation,
             currentGeneration = currentGen(),
         )
-        Thread {
+        workerExecutor.execute {
             var retry = false
             Store(this).use { store ->
                 try {
@@ -48,14 +49,19 @@ class ForwardJob : JobService() {
                         }
                         val destination = ConfigStore.resolveDestination(this, config, item.destinationId)
                         if (destination == null || destination.validationError() != null) {
-                            val disposition = OutboxStateMachine.onSendFailure(
-                                stopped = stopped.get(),
-                                enabled = State.enabled(this),
-                                runGeneration = generation,
-                                currentGeneration = currentGen(),
-                            )
+                            val disposition = synchronized(State.gate) {
+                                val decision = OutboxStateMachine.onSendFailure(
+                                    stopped = stopped.get(),
+                                    enabled = State.enabled(this),
+                                    runGeneration = generation,
+                                    currentGeneration = currentGen(),
+                                )
+                                if (decision == OutboxStateMachine.FailureDisposition.RECORD_FAILURE_AND_ISOLATE) {
+                                    store.failed(item.id)
+                                }
+                                decision
+                            }
                             if (disposition == OutboxStateMachine.FailureDisposition.RECORD_FAILURE_AND_ISOLATE) {
-                                synchronized(State.gate) { store.failed(item.id) }
                                 failedDestinations += item.destinationId
                                 val nextAttempt = OutboxStateMachine.nextAttemptsOnFailure(item.attempts)
                                 State.status(
@@ -71,6 +77,7 @@ class ForwardJob : JobService() {
                             check(request.body.size <= DestinationProtocol.MAX_PAYLOAD_BYTES) {
                                 "消息转义后超过 20KB 限制，请清理该条积压"
                             }
+                            if (!permitted()) return@repeat
                             val conn = URL(request.url).openConnection() as HttpsURLConnection
                             run.connection = conn
                             conn.instanceFollowRedirects = false
@@ -102,14 +109,19 @@ class ForwardJob : JobService() {
                             synchronized(State.gate) { store.done(item.id) }
                             State.status(this, "${destination.type.displayName}「${destination.name}」已接收一条消息")
                         } catch (e: Exception) {
-                            val disposition = OutboxStateMachine.onSendFailure(
-                                stopped = stopped.get(),
-                                enabled = State.enabled(this),
-                                runGeneration = generation,
-                                currentGeneration = currentGen(),
-                            )
+                            val disposition = synchronized(State.gate) {
+                                val decision = OutboxStateMachine.onSendFailure(
+                                    stopped = stopped.get(),
+                                    enabled = State.enabled(this),
+                                    runGeneration = generation,
+                                    currentGeneration = currentGen(),
+                                )
+                                if (decision == OutboxStateMachine.FailureDisposition.RECORD_FAILURE_AND_ISOLATE) {
+                                    store.failed(item.id)
+                                }
+                                decision
+                            }
                             if (disposition == OutboxStateMachine.FailureDisposition.RECORD_FAILURE_AND_ISOLATE) {
-                                synchronized(State.gate) { store.failed(item.id) }
                                 failedDestinations += item.destinationId
                                 val detail = if (e is IllegalStateException) e.message.orEmpty() else "网络连接失败"
                                 val nextAttempt = OutboxStateMachine.nextAttemptsOnFailure(item.attempts)
@@ -126,7 +138,7 @@ class ForwardJob : JobService() {
             synchronized(State.gate) {
                 if (!stopped.get()) {
                     // 与接收广播共用锁，收尾时重新读队列，防止恰在发完最后一条时新短信入队。
-                    val remaining = Store(this).use { it.next() != null }
+                    val remaining = runCatching { Store(this).use { it.next() != null } }.getOrDefault(true)
                     val reschedule = OutboxStateMachine.shouldRescheduleOnFinish(
                         stopped = stopped.get(),
                         retryRequested = retry,
@@ -136,7 +148,7 @@ class ForwardJob : JobService() {
                     jobFinished(params, reschedule)
                 }
             }
-        }.start()
+        }
         return true
     }
     override fun onStopJob(params: JobParameters): Boolean {
@@ -146,6 +158,11 @@ class ForwardJob : JobService() {
     }
     companion object {
         private const val JOB_ID = 7101
+
+        /** 全局单线程串行执行器：确保旧 Run 完全退出后再启动新 Run，避免重入双线程并发重复投递。 */
+        private val workerExecutor = Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "ForwardJobWorker").apply { isDaemon = true }
+        }
         fun schedule(context: Context) {
             if (!State.enabled(context)) return
             val scheduler = context.getSystemService(JobScheduler::class.java)

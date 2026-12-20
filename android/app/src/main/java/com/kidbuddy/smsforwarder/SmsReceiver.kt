@@ -30,26 +30,28 @@ class SmsReceiver : BroadcastReceiver() {
                 val time = SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.CHINA).format(Date(first.timestampMillis))
                 val pdus = (intent.extras?.get("pdus") as? Array<*>)?.mapNotNull { it as? ByteArray } ?: return
                 val smsHash = Protocol.fingerprint(intent.getIntExtra("subscription", -1), pdus)
-                var queued = 0
                 val deviceLabel = State.deviceLabel(context)
-                Store(context).use { store ->
-                    for (dispatch in decision.dispatches) {
+                val enqueueResult = Store(context).use { store ->
+                    OutboxStateMachine.enqueueDispatches(decision.dispatches) { dispatch ->
                         val destHash = "$smsHash:${dispatch.destination.id}"
                         val text = MessageFormatter.format(dispatch.rule.name, first.originatingAddress, time, body, deviceLabel)
-                        if (store.add(text, destHash, dispatch.destination.id, dispatch.rule.name)) {
-                            queued++
-                        }
+                        store.add(text, destHash, dispatch.destination.id, dispatch.rule.name)
                     }
                 }
-                if (queued > 0) {
-                    val msg = if (queued == 1) {
-                        val target = decision.dispatches.first().destination
-                        "收到短信，等待发送到${target.type.displayName}「${target.name}」"
-                    } else {
-                        "收到短信，已入队等待发送到 $queued 个目的地"
+                if (enqueueResult.shouldSchedule) {
+                    val msg = when {
+                        enqueueResult.lastError != null ->
+                            "收到短信，已入队 ${enqueueResult.queuedCount} 个目的地；部分未入队：${enqueueResult.lastError}"
+                        enqueueResult.queuedCount == 1 -> {
+                            val target = decision.dispatches.first().destination
+                            "收到短信，等待发送到${target.type.displayName}「${target.name}」"
+                        }
+                        else -> "收到短信，已入队等待发送到 ${enqueueResult.queuedCount} 个目的地"
                     }
                     State.status(context, msg)
                     ForwardJob.schedule(context)
+                } else if (enqueueResult.lastError != null) {
+                    State.status(context, enqueueResult.lastError)
                 }
             } catch (e: IllegalArgumentException) {
                 State.status(context, e.message ?: "短信未入队")
